@@ -1,0 +1,2185 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover" />
+<meta name="theme-color" content="#000000" />
+<title>物理弹球 · 无广告复刻版</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{height:100%;background:#000;overflow:hidden;overscroll-behavior:none;
+    font-family:"PingFang SC","Microsoft YaHei",system-ui,-apple-system,sans-serif}
+  body{display:flex;align-items:center;justify-content:center;touch-action:none;
+    user-select:none;-webkit-user-select:none}
+  #cv{display:block;background:#000;touch-action:none;border-radius:2px}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<script>
+(function () {
+"use strict";
+
+/* =========================================================
+   物理弹球 · 无广告复刻版
+   规则：球从顶部缺口落下 → 重力弹射 → 底部两侧回收至顶部
+        所有球回收后 方块整体上移 1 行，底部补 1 行新方块
+        方块碰到顶部虚线 = 游戏结束
+   ========================================================= */
+
+/* ---------------- 画布 ---------------- */
+const W = 450, H = 950;
+const cv = document.getElementById("cv");
+const ctx = cv.getContext("2d", { alpha: false });
+let DPR = 1;
+
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  cv.width = Math.round(W * DPR);
+  cv.height = Math.round(H * DPR);
+  const s = Math.min(window.innerWidth / W, window.innerHeight / H);
+  cv.style.width = (W * s) + "px";
+  cv.style.height = (H * s) + "px";
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener("resize", resize);
+window.addEventListener("orientationchange", () => setTimeout(resize, 120));
+resize();
+
+/* ---------------- 常量 ---------------- */
+const FIELD = { l: 30, r: 420, t: 120, b: 800 };
+const GAP = { x: 225, y: 190 };
+const LINE_Y = 206;              // 顶部虚线（死亡线）
+const COLS = 8, ROWS = 12, CH = 44;
+const CW = (FIELD.r - FIELD.l) / COLS;
+const GRID_BOTTOM = 742;         // 最底一行的下边缘
+const BALL_R = 10;
+const GRAVITY = 1250;
+const MAXV = 1050;               // 速度上限
+const LAUNCH_SPEED = 760;        // 发射初速度（首发直线段全程保持）
+const MIN_HIT_SPEED = 600;       // 撞完东西的最低反弹速度，避免越弹越蔫
+let FAST_TRIGGER = 5.5;          // 单球飞行超过该秒数 → 自动加速
+const FAST_RATE = 3;             // 加速倍率
+const SUBSTEP = 1 / 240;         // 物理子步长
+const TAU = Math.PI * 2;
+
+/* 托管机器人：目标评分 = 高度权重 × 归一化高度 + 数字权重 × 归一化数字 */
+const BOT_W_ROW = 1.0;
+const BOT_W_SIZE = 0.45;
+const BOT_AIM_DELAY = 0.30;      // 进入瞄准后多久开始选目标
+const BOT_FIRE_DELAY = 0.22;     // 显示瞄准线多久后发射
+
+const rnd = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+/* 方块颜色随数字递增：橙 → 黄 → 绿 → 青 → 蓝 → 红 → 紫
+   阈值按“相对倍率”计算，所以调大数字倍率不会让所有方块都变紫 */
+const TIERS = [
+  { max: 1,        c: "#FFB020", s: "#5c3a00" },
+  { max: 2,        c: "#FFD60A", s: "#5c4d00" },
+  { max: 5,        c: "#2BE52B", s: "#0a5c0a" },
+  { max: 8,        c: "#22D3EE", s: "#06505c" },
+  { max: 12,       c: "#2E90FA", s: "#073d70" },
+  { max: 18,       c: "#FF4040", s: "#6b0d0d" },
+  { max: Infinity, c: "#B15CFF", s: "#3f1370" }
+];
+function tier(hp) {
+  const v = hp / Math.max(1, multAt(S.level));
+  for (let i = 0; i < TIERS.length; i++) if (v <= TIERS[i].max) return TIERS[i];
+  return TIERS[TIERS.length - 1];
+}
+/* 形状只影响反弹方向（偏转强度） */
+const DEFLECT = { circle: 0.10, square: 0.05, pentagon: 0.22, triangle: 0.45 };
+
+/* 难度：方块数字的平均值依次升高 */
+const MODES = {
+  easy:   { name: "简单", base: 1, k: 0.25, spread: 1, amp: 0.65, c: "#7CFF6B", desc: "数字最小，节奏轻松" },
+  normal: { name: "普通", base: 1, k: 0.60, spread: 2, amp: 1.00, c: "#FFD60A", desc: "标准节奏" },
+  hard:   { name: "困难", base: 2, k: 1.00, spread: 3, amp: 1.30, c: "#FF5C5C", desc: "数字更大，容错更低" }
+};
+const MODE_KEYS = ["easy", "normal", "hard"];
+function modeCfg() { return MODES[S.mode] || MODES.normal; }
+
+/* 数字倍率：第 1 关永远是 1×（不变），到第 10 关放大到 S.mult 倍，之后保持 */
+const MULT_MIN = 1, MULT_MAX = 30, MULT_STEP = 0.5;
+const MULT_LEVEL = 10;
+function multAt(level) {
+  if (level <= 1) return 1;
+  if (level >= MULT_LEVEL) return S.mult;
+  return 1 + (S.mult - 1) * (level - 1) / (MULT_LEVEL - 1);
+}
+
+/* ---------------- 状态 ---------------- */
+const S = {
+  state: "menu",           // menu | aim | flying | paused | over | help
+  prevState: "aim",
+  mode: "normal",
+  mult: 10,                // 第 10 关的数字倍率（第 1 关恒为 1×）
+  level: 1, wave: 0, score: 0, best: 0,
+  bests: { easy: 0, normal: 0, hard: 0 },
+  balls: [], blocks: [], parts: [], pops: [],
+  aim: 0, aiming: false,
+  launchQueue: [], homeDelay: 0,
+  bomb: 2, bolt: 2, adUsed: false,
+  shake: 0, banner: null,
+  t: 0, muted: false,
+  rate: 1,                 // 当前时间倍率（超时球自动加速）
+  fastLock: false,         // 本轮是否已进入加速（锁定到本轮所有球回收）
+  bot: false,              // 托管游玩
+  botPlus: true,           // 托管时是否自动点 +5 球
+  botTimer: 0, botAimed: false, lastState: "",
+  botTarget: null,         // 当前瞄准的目标（仅用于高亮显示）
+  hitSnd: 0, err: null
+};
+MODE_KEYS.forEach(function (k) {
+  try { S.bests[k] = parseInt(localStorage.getItem("bounce_best_" + k) || "0", 10) || 0; }
+  catch (e) { S.bests[k] = 0; }
+});
+try {
+  const sm = parseFloat(localStorage.getItem("bounce_mult") || "10");
+  if (isFinite(sm)) S.mult = clamp(Math.round(sm * 2) / 2, MULT_MIN, MULT_MAX);
+} catch (e) {}
+try { S.botPlus = localStorage.getItem("bounce_botplus") !== "0"; } catch (e) {}
+S.best = S.bests[S.mode];
+
+/* ---------------- 网格坐标 ---------------- */
+const cellX = c => FIELD.l + (c + 0.5) * CW;
+const cellY = r => GRID_BOTTOM - (r + 0.5) * CH;
+const bottomY = x => {
+  const t = (x - FIELD.l) / (FIELD.r - FIELD.l);
+  return 790 + Math.sin(Math.PI * clamp(t, 0, 1)) * 16;
+};
+const isBlock = b => b.type === "block" || b.type === "bomb";
+const isPick = b => b.type === "enlarge" || b.type === "add";
+
+/* ---------------- 音效 ---------------- */
+let AC = null;
+function initAudio() {
+  if (AC) return;
+  try {
+    const C = window.AudioContext || window.webkitAudioContext;
+    if (C) AC = new C();
+  } catch (e) { AC = null; }
+}
+function tone(freq, dur, type, vol, slideTo) {
+  if (!AC || S.muted) return;
+  const t0 = AC.currentTime;
+  const o = AC.createOscillator();
+  const g = AC.createGain();
+  o.type = type || "square";
+  o.frequency.setValueAtTime(freq, t0);
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t0 + dur);
+  g.gain.setValueAtTime(0.0001, t0);
+  g.gain.exponentialRampToValueAtTime(vol || 0.05, t0 + 0.008);
+  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  o.connect(g); g.connect(AC.destination);
+  o.start(t0); o.stop(t0 + dur + 0.02);
+}
+function noise(dur, vol) {
+  if (!AC || S.muted) return;
+  const n = Math.floor(AC.sampleRate * dur);
+  const buf = AC.createBuffer(1, n, AC.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / n);
+  const src = AC.createBufferSource();
+  const g = AC.createGain();
+  const f = AC.createBiquadFilter();
+  f.type = "lowpass"; f.frequency.value = 1200;
+  g.gain.value = vol || 0.2;
+  src.buffer = buf; src.connect(f); f.connect(g); g.connect(AC.destination);
+  src.start();
+}
+function sfx(k) {
+  if (!AC || S.muted) return;
+  switch (k) {
+    case "hit":
+      if (S.hitSnd > 14) return;
+      S.hitSnd++;
+      tone(rnd(420, 620), 0.035, "square", 0.028);
+      break;
+    case "pop":   tone(rnd(240, 300), 0.09, "triangle", 0.07, 90); break;
+    case "pick":  tone(760, 0.10, "sine", 0.07, 1250); break;
+    case "launch":tone(150, 0.14, "sawtooth", 0.05, 420); break;
+    case "boom":  noise(0.28, 0.22); tone(90, 0.25, "sine", 0.12, 40); break;
+    case "bolt":  tone(900, 0.12, "square", 0.05, 200); break;
+    case "rise":  tone(320, 0.08, "sine", 0.04, 420); break;
+    case "clear": tone(520, 0.12, "sine", 0.07, 780); setTimeout(() => tone(780, 0.18, "sine", 0.07, 1180), 110); break;
+    case "over":  tone(320, 0.5, "sine", 0.09, 70); break;
+  }
+}
+
+/* ---------------- 实体 ---------------- */
+function makeBall(x, y, lv) {
+  return { x: x, y: y, vx: 0, vy: 0, r: BALL_R, level: lv || 1, state: "home",
+           age: 0, real: 0, path: null, pi: 0, glow: 0, hit: false };
+}
+
+/* 各形状的真实几何：sides=0 为圆，其余为正多边形（R 为外接圆半径） */
+const SHAPES = {
+  circle:   { sides: 0, R: 20.5, rotJ: 0 },
+  square:   { sides: 4, R: 23.0, rotJ: 0.10 },
+  pentagon: { sides: 5, R: 22.0, rotJ: Math.PI },
+  triangle: { sides: 3, R: 22.0, rotJ: Math.PI }
+};
+const SHAPE_KEYS = ["circle", "square", "pentagon", "triangle"];
+
+function makeVerts(n, R, rot) {
+  /* 四边形加 45° 相位，画成正方形（否则顶点朝上下左右会变成菱形） */
+  const phase = n === 4 ? Math.PI / 4 : 0;
+  const v = [];
+  for (let i = 0; i < n; i++) {
+    const a = rot + phase + i * TAU / n - Math.PI / 2;
+    v.push({ x: Math.cos(a) * R, y: Math.sin(a) * R });
+  }
+  return v;
+}
+
+function mkBlock(r, c, hp, type) {
+  const shape = SHAPE_KEYS[(Math.random() * SHAPE_KEYS.length) | 0];
+  const sp = SHAPES[shape];
+  const rot = sp.rotJ ? rnd(-sp.rotJ, sp.rotJ) : 0;
+  return {
+    r: r, c: c, type: type, shape: shape, rot: rot,
+    sides: sp.sides, R: sp.R, bound: sp.R,
+    verts: sp.sides ? makeVerts(sp.sides, sp.R, rot) : null,
+    hp: hp, maxhp: hp,
+    x: cellX(c), y: cellY(r), ty: cellY(r),
+    flash: 0, born: 0, dead: false
+  };
+}
+
+/* ---------------- 关卡生成 ---------------- */
+/* 基础数字 = 难度基准 + 关卡成长，再乘以当前关倍率（第 1 关恒 1×）
+   具体方块在此基础上浮动，所以不会出现“清一色整十” */
+function baseHP(level) {
+  const M = modeCfg();
+  return (M.base + Math.floor(level * M.k) + M.spread / 2) * multAt(level);
+}
+function avgHP(level) { return baseHP(level); }
+
+/* 浮动分布：多数贴近基础值，一部分偏小，少量偏大，极少数约 2 倍 */
+const HP_SHAPE = [
+  { w: 0.55, lo: 0.80, hi: 1.20 },   // 主体：紧贴基础值
+  { w: 0.20, lo: 1.20, hi: 1.70 },   // 偏硬
+  { w: 0.20, lo: 0.22, hi: 0.80 },   // 偏软（能打出 1/2/3 这种小数字）
+  { w: 0.05, lo: 1.80, hi: 2.30 }    // 小概率大块（约 2 倍）
+];
+function rollHP(base, amp) {
+  const r = Math.random();
+  let acc = 0, pick = HP_SHAPE[0];
+  for (let i = 0; i < HP_SHAPE.length; i++) {
+    acc += HP_SHAPE[i].w;
+    if (r <= acc) { pick = HP_SHAPE[i]; break; }
+  }
+  let f = 1 + (rnd(pick.lo, pick.hi) - 1) * amp;
+  f = clamp(f, 0.12, 3);
+  return Math.max(1, Math.round(base * f));
+}
+
+function spawnRowAt(r) {
+  const M = modeCfg();
+  const base = baseHP(S.level);
+  const cells = [];
+  for (let c = 0; c < COLS; c++) if (Math.random() > 0.33) cells.push(c);
+  if (!cells.length) cells.push((Math.random() * COLS) | 0);
+
+  let pickCell = -1;
+  if (Math.random() < 0.78 && cells.length > 1) {
+    pickCell = cells[(Math.random() * cells.length) | 0];
+  }
+  for (let i = 0; i < cells.length; i++) {
+    const c = cells[i];
+    if (c === pickCell) {
+      S.blocks.push(mkBlock(r, c, 1, Math.random() < 0.5 ? "enlarge" : "add"));
+    } else {
+      S.blocks.push(mkBlock(r, c, rollHP(base, M.amp), "block"));
+    }
+  }
+}
+
+function levelUp() {
+  S.level++;
+  S.adUsed = false;
+  S.balls.push(makeBall(GAP.x, GAP.y, 1));
+  S.bomb++;
+  S.bolt++;
+  S.banner = { text: "第 " + S.level + " 关", sub: "+1 球  +1 炸弹  +1 闪电  +5 球已刷新", t: 0, dur: 1.5 };
+  sfx("clear");
+}
+
+function newGame(mode) {
+  if (mode && MODES[mode]) S.mode = mode;
+  S.best = S.bests[S.mode] || 0;
+  S.level = 1; S.wave = 0; S.score = 0;
+  S.balls = []; S.blocks = []; S.parts = []; S.pops = [];
+  S.bomb = 2; S.bolt = 2; S.adUsed = false;
+  S.shake = 0; S.banner = null;
+  S.rate = 1;
+  S.fastLock = false;
+  S.botTarget = null;
+  S.botTimer = 0;
+  S.botAimed = false;
+  S.aim = 0; S.aiming = false; S.launchQueue = []; S.homeDelay = 0;
+  for (let i = 0; i < 5; i++) S.balls.push(makeBall(GAP.x, GAP.y, 1));
+  spawnRowAt(0);
+  spawnRowAt(1);
+  S.state = "aim";
+  S.banner = { text: "第 1 关", sub: "拖动瞄准 · 松手发射", t: 0, dur: 1.2 };
+}
+
+/* ---------------- 粒子 / 飘字 ---------------- */
+function burst(x, y, color, n) {
+  for (let i = 0; i < n; i++) {
+    const a = rnd(0, TAU), sp = rnd(60, 330);
+    S.parts.push({ x: x, y: y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
+                   life: rnd(0.28, 0.7), max: 0.7, color: color, size: rnd(2, 4.6) });
+  }
+}
+function popText(x, y, text, color) {
+  S.pops.push({ x: x, y: y, text: text, color: color, t: 0, dur: 0.95 });
+}
+
+/* ---------------- 发射 ---------------- */
+function fireBall(b) {
+  const a = S.aim + rnd(-0.035, 0.035);
+  b.state = "fly";
+  b.age = 0;
+  b.real = 0;
+  b.hit = false;              // 首次撞击前不受重力
+  b.x = GAP.x + rnd(-2, 2);
+  b.y = GAP.y + 2;
+  b.vx = Math.sin(a) * LAUNCH_SPEED;
+  b.vy = Math.cos(a) * LAUNCH_SPEED;
+  b.path = null;
+}
+function launchAll() {
+  if (S.state !== "aim") return;
+  const list = S.balls.filter(b => b.state === "home");
+  if (!list.length) return;
+  S.state = "flying";
+  S.aiming = false;
+  S.homeDelay = 0;
+  list.forEach((b, i) => S.launchQueue.push({ b: b, t: i * 0.045 }));
+  sfx("launch");
+}
+
+/* ---------------- 回收 ---------------- */
+function startReturn(b) {
+  if (b.state !== "fly") return;
+  b.state = "ret";
+  const left = b.x < GAP.x;
+  const wx = left ? FIELD.l + BALL_R + 2 : FIELD.r - BALL_R - 2;
+  b.path = [
+    { x: wx, y: b.y },
+    { x: wx, y: 198 },
+    { x: GAP.x, y: GAP.y - 4 }
+  ];
+  b.pi = 0;
+}
+function moveReturn(b, dt) {
+  let remain = 1150 * dt;
+  while (remain > 0 && b.pi < b.path.length) {
+    const p = b.path[b.pi];
+    const dx = p.x - b.x, dy = p.y - b.y;
+    const d = Math.hypot(dx, dy);
+    if (d <= remain) { b.x = p.x; b.y = p.y; remain -= d; b.pi++; }
+    else { b.x += (dx / d) * remain; b.y += (dy / d) * remain; remain = 0; }
+  }
+  if (b.pi >= b.path.length) {
+    b.state = "home"; b.x = GAP.x; b.y = GAP.y; b.vx = 0; b.vy = 0;
+  }
+}
+
+/* ---------------- 碰撞 ---------------- */
+function collect(bl, b) {
+  bl.dead = true;
+  b.hit = true;
+  S.score += 15;
+  burst(bl.x, bl.y, bl.type === "add" ? "#9BE15D" : "#5AD1FF", 14);
+  if (b.level === 1 && bl.type === "enlarge") {
+    b.level = 2;
+    b.glow = 1;
+    S.score += 25;
+    popText(bl.x, bl.y - 6, "升级 ×2", "#22D3EE");
+  } else {
+    const nb = makeBall(bl.x, bl.y, 1);
+    nb.state = "fly";
+    nb.age = 0;
+    const sp = Math.hypot(b.vx, b.vy) * 0.65 + 130;
+    const a = Math.atan2(b.vy, b.vx) + rnd(-0.7, 0.7);
+    nb.vx = Math.cos(a) * sp;
+    nb.vy = Math.sin(a) * sp;
+    S.balls.push(nb);
+    popText(bl.x, bl.y - 6, "+1 球", "#A3E635");
+  }
+  sfx("pick");
+}
+
+function hurt(bl, b) {
+  bl.hp -= b.level;
+  bl.flash = 1;
+  S.score += b.level;
+  if (bl.hp <= 0) destroy(bl);
+  else sfx("hit");
+}
+
+function destroy(bl) {
+  if (bl.dead) return;
+  bl.dead = true;
+  S.score += 10;
+  burst(bl.x, bl.y, tier(bl.maxhp).c, 12);
+  sfx("pop");
+  if (bl.type === "bomb") explode(bl);
+}
+
+function explode(bl) {
+  S.shake = 12;
+  burst(bl.x, bl.y, "#FF7B3D", 26);
+  sfx("boom");
+  for (let i = 0; i < S.blocks.length; i++) {
+    const o = S.blocks[i];
+    if (o === bl || o.dead || !isBlock(o)) continue;
+    if (Math.hypot(o.x - bl.x, o.y - bl.y) <= 82) {
+      o.hp = 0;
+      S.score += 5;
+      destroy(o);
+    }
+  }
+}
+
+/* 点在凸多边形内部（顶点按顺序） */
+function pointInPoly(x, y, V) {
+  let pos = 0, neg = 0;
+  for (let i = 0; i < V.length; i++) {
+    const a = V[i], c = V[(i + 1) % V.length];
+    const cr = (c.x - a.x) * (y - a.y) - (c.y - a.y) * (x - a.x);
+    if (cr > 0) pos++; else if (cr < 0) neg++;
+  }
+  return pos === 0 || neg === 0;
+}
+
+/* 点是否落在方块（或道具）的实际形状内，供弹道预览使用 */
+function pointInBlock(b, x, y) {
+  const lx = x - b.x, ly = y - b.y;
+  if (isPick(b)) return lx * lx + ly * ly < 16 * 16;
+  if (b.sides === 0) return lx * lx + ly * ly < b.R * b.R;
+  return pointInPoly(lx, ly, b.verts);
+}
+
+/* 球与方块真实形状的碰撞：返回 {pen, nx, ny}，无碰撞返回 null */
+function hitShape(bl, bx, by) {
+  const lx = bx - bl.x, ly = by - bl.y;
+
+  if (bl.sides === 0) {
+    const d = Math.hypot(lx, ly);
+    const pen = bl.R + BALL_R - d;
+    if (pen <= 0) return null;
+    const nx = d > 1e-6 ? lx / d : 0;
+    const ny = d > 1e-6 ? ly / d : -1;
+    return { pen: pen, nx: nx, ny: ny };
+  }
+
+  const V = bl.verts;
+  let bestD2 = Infinity, px = 0, py = 0;
+  for (let i = 0; i < V.length; i++) {
+    const a = V[i], c = V[(i + 1) % V.length];
+    const ex = c.x - a.x, ey = c.y - a.y;
+    const t = clamp(((lx - a.x) * ex + (ly - a.y) * ey) / (ex * ex + ey * ey), 0, 1);
+    const qx = a.x + ex * t, qy = a.y + ey * t;
+    const d2 = (lx - qx) * (lx - qx) + (ly - qy) * (ly - qy);
+    if (d2 < bestD2) { bestD2 = d2; px = qx; py = qy; }
+  }
+
+  const dist = Math.sqrt(bestD2);
+  const inside = pointInPoly(lx, ly, V);
+
+  if (!inside && dist >= BALL_R) return null;
+
+  let nx, ny;
+  if (inside) {
+    // 球心进了多边形：沿最近边法线往外推
+    nx = px - lx; ny = py - ly;
+    const L = Math.hypot(nx, ny) || 1;
+    return { pen: dist + BALL_R, nx: nx / L, ny: ny / L };
+  }
+  const inv = 1 / (dist || 1);
+  nx = (lx - px) * inv;
+  ny = (ly - py) * inv;
+  return { pen: BALL_R - dist, nx: nx, ny: ny };
+}
+
+function collide(b) {
+  for (let iter = 0; iter < 2; iter++) {
+    let hit = null, bestPen = 0, nx = 0, ny = -1;
+    for (let i = 0; i < S.blocks.length; i++) {
+      const bl = S.blocks[i];
+      if (bl.dead) continue;
+      if (isPick(bl)) {
+        const dx = b.x - bl.x, dy = b.y - bl.y;
+        if (dx * dx + dy * dy < (BALL_R + 15) * (BALL_R + 15)) { collect(bl, b); return; }
+        continue;
+      }
+      // 快速剔除（外接圆包围盒）
+      if (Math.abs(b.x - bl.x) > bl.bound + BALL_R) continue;
+      if (Math.abs(b.y - bl.y) > bl.bound + BALL_R) continue;
+
+      const r = hitShape(bl, b.x, b.y);
+      if (r && r.pen > bestPen) { bestPen = r.pen; hit = bl; nx = r.nx; ny = r.ny; }
+    }
+    if (!hit) return;
+
+    b.hit = true;                       // 撞到东西后开始受重力
+    b.x += nx * (bestPen + 0.05);
+    b.y += ny * (bestPen + 0.05);
+
+    const vn = b.vx * nx + b.vy * ny;
+    if (vn < 0) { b.vx -= 2 * vn * nx; b.vy -= 2 * vn * ny; }
+
+    const ang = (Math.random() * 2 - 1) * DEFLECT[hit.shape];
+    const ca = Math.cos(ang), sa = Math.sin(ang);
+    const vx = b.vx * ca - b.vy * sa;
+    const vy = b.vx * sa + b.vy * ca;
+    b.vx = vx * 0.99;
+    b.vy = vy * 0.99;
+    boostMin(b);
+
+    hurt(hit, b);
+  }
+}
+
+/* 反弹后保底速度：避免球在方块缝里越弹越蔫 */
+function boostMin(b) {
+  const s = Math.hypot(b.vx, b.vy);
+  if (s > 0.001) {
+    if (s < MIN_HIT_SPEED) { const k = MIN_HIT_SPEED / s; b.vx *= k; b.vy *= k; }
+  } else {
+    b.vx = 0;
+    b.vy = -MIN_HIT_SPEED;
+  }
+}
+
+function stepBall(b, dt) {
+  b.age += dt;
+  if (b.hit) b.vy += GRAVITY * dt;      // 首发直线段：撞到东西之前无重力
+  const sp = Math.hypot(b.vx, b.vy);
+  if (sp > MAXV) { b.vx *= MAXV / sp; b.vy *= MAXV / sp; }
+  b.x += b.vx * dt;
+  b.y += b.vy * dt;
+
+  let bounced = false;
+  if (b.x < FIELD.l + BALL_R) {
+    b.x = FIELD.l + BALL_R; b.vx = Math.abs(b.vx) * 0.99; b.hit = true; bounced = true;
+  }
+  if (b.x > FIELD.r - BALL_R) {
+    b.x = FIELD.r - BALL_R; b.vx = -Math.abs(b.vx) * 0.99; b.hit = true; bounced = true;
+  }
+  if (b.y < 62) {
+    b.y = 62; b.vy = Math.abs(b.vy) * 0.7; b.hit = true; bounced = true;
+  }
+  if (bounced) boostMin(b);
+
+  collide(b);
+
+  if (b.y > bottomY(b.x) - BALL_R + 3) { startReturn(b); return; }
+}
+
+/* ---------------- 回合推进 ---------------- */
+function finishRound() {
+  S.wave++;
+  const left = S.blocks.filter(isBlock).length;
+
+  // 清屏奖励
+  if (left === 0) {
+    S.score += 300;
+    S.balls.push(makeBall(GAP.x, GAP.y, 1));
+    S.balls.push(makeBall(GAP.x, GAP.y, 1));
+    S.blocks = [];
+    spawnRowAt(0);
+    spawnRowAt(1);
+    S.state = "aim";
+    S.banner = { text: "清屏！", sub: "+300 分  +2 球", t: 0, dur: 1.4 };
+    sfx("clear");
+    return;
+  }
+
+  let over = false;
+  for (let i = 0; i < S.blocks.length; i++) {
+    const b = S.blocks[i];
+    b.r++;
+    b.ty = cellY(b.r);
+    if (isBlock(b) && b.r >= ROWS) over = true;
+  }
+  S.blocks = S.blocks.filter(b => b.r < ROWS);
+  if (over) { gameOver(); return; }
+
+  spawnRowAt(0);
+  S.state = "aim";
+
+  if (S.wave % 6 === 0) {
+    levelUp();
+  } else {
+    let topR = 0;
+    for (let i = 0; i < S.blocks.length; i++) {
+      const b = S.blocks[i];
+      if (isBlock(b) && b.r > topR) topR = b.r;
+    }
+    if (topR >= 8) S.banner = { text: "危险！方块接近顶端", sub: "", t: 0, dur: 0.9 };
+    sfx("rise");
+  }
+}
+
+function gameOver() {
+  S.state = "over";
+  if (S.score > (S.bests[S.mode] || 0)) {
+    S.bests[S.mode] = S.score;
+    try { localStorage.setItem("bounce_best_" + S.mode, String(S.score)); } catch (e) {}
+  }
+  S.best = S.bests[S.mode];
+  sfx("over");
+}
+
+/* ---------------- 技能 ---------------- */
+function useBomb() {
+  if (S.bomb <= 0) return;
+  if (S.state !== "aim" && S.state !== "flying") return;
+  const cands = S.blocks.filter(b => isBlock(b) && b.type !== "bomb" && !b.dead);
+  if (!cands.length) return;
+  S.bomb--;
+  const bl = cands[(Math.random() * cands.length) | 0];
+  bl.type = "bomb"; bl.hp = 1; bl.maxhp = 1; bl.flash = 1;
+  popText(bl.x, bl.y - 10, "炸弹！", "#FF5C5C");
+  burst(bl.x, bl.y, "#FF5C5C", 12);
+  sfx("pick");
+}
+
+function useBolt() {
+  if (S.bolt <= 0) return;
+  if (S.state !== "aim" && S.state !== "flying") return;
+  const row0 = S.blocks.filter(b => b.r === 0);
+  if (!row0.length) return;
+  S.bolt--;
+  const n = row0.length;
+  S.blocks = S.blocks.filter(b => b.r !== 0);
+  for (let i = 0; i < S.blocks.length; i++) {
+    const b = S.blocks[i];
+    b.r--; b.ty = cellY(b.r);
+  }
+  S.score += 5 * n;
+  S.shake = 7;
+  burst(225, GRID_BOTTOM - 18, "#FFE066", 20);
+  popText(225, GRID_BOTTOM - 60, "清空最底行", "#FFE066");
+  sfx("bolt");
+}
+
+function addBallsBtn() {
+  if (S.adUsed) return;
+  if (S.state !== "aim" && S.state !== "flying") return;
+  S.adUsed = true;
+  for (let i = 0; i < 5; i++) {
+    const b = makeBall(GAP.x, GAP.y, 1);
+    S.balls.push(b);
+    if (S.state === "flying") {
+      fireBall(b);
+      b.x += rnd(-26, 26);
+      b.vx += rnd(-70, 70);
+    }
+  }
+  popText(225, 836, "+5 球", "#FFD60A");
+  sfx("pick");
+}
+
+/* ---------------- 输入 ---------------- */
+function pos(e) {
+  const r = cv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) / r.width * W, y: (e.clientY - r.top) / r.height * H };
+}
+function setAim(p) {
+  const dx = p.x - GAP.x;
+  let dy = p.y - GAP.y;
+  if (dy < 1) dy = 1;                       // 允许接近水平，覆盖下半 180°
+  S.aim = clamp(Math.atan2(dx, dy), -Math.PI / 2, Math.PI / 2);
+}
+function inRect(p, r) {
+  return p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h;
+}
+
+const BTN = {
+  again:   { x: 105, y: 505, w: 240, h: 52 },
+  change:  { x: 105, y: 569, w: 240, h: 46 },
+  resume:  { x: 105, y: 432, w: 240, h: 48 },
+  restart: { x: 105, y: 492, w: 240, h: 48 },
+  pmenu:   { x: 105, y: 552, w: 240, h: 48 },
+  close:   { x: 105, y: 856, w: 240, h: 44 },
+  plus:    { x: 157, y: 851, w: 136, h: 46 },
+  mEasy:   { x: 85, y: 286, w: 280, h: 68 },
+  mNormal: { x: 85, y: 362, w: 280, h: 68 },
+  mHard:   { x: 85, y: 438, w: 280, h: 68 },
+  mHelp:   { x: 145, y: 656, w: 160, h: 46 }
+};
+const MODE_BTN = [BTN.mEasy, BTN.mNormal, BTN.mHard];
+
+/* 数字倍率滑块几何 */
+const SLIDER = { x: 105, y: 586, w: 240, h: 12, knob: 11 };
+let sliderDrag = false;
+
+function sliderHit(p) {
+  return p.x > SLIDER.x - 22 && p.x < SLIDER.x + SLIDER.w + 22 &&
+         p.y > SLIDER.y - 26 && p.y < SLIDER.y + 30;
+}
+function setMultFromX(x) {
+  const t = clamp((x - SLIDER.x) / SLIDER.w, 0, 1);
+  let v = MULT_MIN + t * (MULT_MAX - MULT_MIN);
+  v = Math.round(v / MULT_STEP) * MULT_STEP;
+  S.mult = clamp(v, MULT_MIN, MULT_MAX);
+  try { localStorage.setItem("bounce_mult", String(S.mult)); } catch (e) {}
+}
+function fmtMult(v) {
+  return (Math.abs(v - Math.round(v)) < 0.01 ? String(Math.round(v)) : v.toFixed(1));
+}
+
+let drag = null;
+
+function onDown(e) {
+  e.preventDefault();
+  initAudio();
+  if (AC && AC.state === "suspended") AC.resume();
+  const p = pos(e);
+
+  if (S.state === "menu") {
+    if (sliderHit(p)) { sliderDrag = true; setMultFromX(p.x); return; }
+    if (inRect(p, BTN.mEasy)) newGame("easy");
+    else if (inRect(p, BTN.mNormal)) newGame("normal");
+    else if (inRect(p, BTN.mHard)) newGame("hard");
+    else if (inRect(p, BTN.mHelp)) { S.prevState = "menu"; S.state = "help"; }
+    return;
+  }
+  if (S.state === "over") {
+    if (inRect(p, BTN.again)) newGame(S.mode);
+    else if (inRect(p, BTN.change)) S.state = "menu";
+    return;
+  }
+  if (S.state === "help") { if (inRect(p, BTN.close)) S.state = S.prevState; return; }
+  if (S.state === "paused") {
+    if (inRect(p, BTN.resume)) S.state = S.prevState;
+    else if (inRect(p, BTN.restart)) newGame(S.mode);
+    else if (inRect(p, BTN.pmenu)) S.state = "menu";
+    return;
+  }
+
+  if (dist(p, { x: 36, y: 52 }) < 24) { S.prevState = S.state; S.state = "paused"; return; }
+  if (dist(p, { x: 86, y: 52 }) < 22) { S.muted = !S.muted; return; }
+  if (dist(p, { x: 132, y: 52 }) < 22) { S.prevState = S.state; S.state = "help"; return; }
+  if (dist(p, { x: 180, y: 52 }) < 22) {
+    S.bot = !S.bot;
+    S.botTimer = 0; S.botAimed = false; S.botTarget = null;
+    return;
+  }
+  if (S.bot && p.x >= 202 && p.x <= 318 && p.y >= 34 && p.y <= 64) {
+    S.botPlus = !S.botPlus;
+    try { localStorage.setItem("bounce_botplus", S.botPlus ? "1" : "0"); } catch (e) {}
+    return;
+  }
+
+  if (dist(p, { x: 64, y: 874 }) < 36) { useBomb(); return; }
+  if (dist(p, { x: 386, y: 874 }) < 36) { useBolt(); return; }
+  if (inRect(p, BTN.plus)) { addBallsBtn(); return; }
+
+  if (S.state === "aim") {
+    drag = p;
+    S.aiming = true;
+    setAim(p);
+  }
+}
+function onMove(e) {
+  if (sliderDrag) {
+    e.preventDefault();
+    setMultFromX(pos(e).x);
+    return;
+  }
+  if (!drag) return;
+  e.preventDefault();
+  setAim(pos(e));
+}
+function onUp(e) {
+  sliderDrag = false;
+  if (!drag) return;
+  drag = null;
+  if (S.state === "aim") launchAll();
+}
+
+cv.addEventListener("pointerdown", onDown, { passive: false });
+cv.addEventListener("pointermove", onMove, { passive: false });
+window.addEventListener("pointerup", onUp);
+window.addEventListener("pointercancel", onUp);
+window.addEventListener("contextmenu", e => e.preventDefault());
+window.addEventListener("keydown", e => {
+  const HALF = Math.PI / 2;
+  if (e.key === "ArrowLeft") { S.aim = clamp(S.aim - 0.05, -HALF, HALF); }
+  else if (e.key === "ArrowRight") { S.aim = clamp(S.aim + 0.05, -HALF, HALF); }
+  else if (e.key === " " || e.key === "Enter") {
+    e.preventDefault();
+    if (S.state === "aim") launchAll();
+    else if (S.state === "over" || S.state === "menu") newGame(S.mode);
+  }
+  else if (e.key === "1" && S.state === "menu") newGame("easy");
+  else if (e.key === "2" && S.state === "menu") newGame("normal");
+  else if (e.key === "3" && S.state === "menu") newGame("hard");
+  else if (e.key === "p" || e.key === "P") {
+    if (S.state === "paused") S.state = S.prevState;
+    else if (S.state !== "menu" && S.state !== "over") { S.prevState = S.state; S.state = "paused"; }
+  }
+});
+
+/* ---------------- 托管机器人 ---------------- */
+/* 评分 = 高度权重 × (row / 最高行) + 数字权重 × (hp / 场上最大 hp)
+   分数最高的方块就是本轮瞄准目标 */
+function bestTarget() {
+  let best = null, bestScore = -1e9, maxHp = 1;
+  for (let i = 0; i < S.blocks.length; i++) {
+    const b = S.blocks[i];
+    if (isBlock(b) && b.hp > maxHp) maxHp = b.hp;
+  }
+  for (let i = 0; i < S.blocks.length; i++) {
+    const b = S.blocks[i];
+    if (!isBlock(b)) continue;
+    const hN = b.r / (ROWS - 1);
+    const sN = b.hp / maxHp;
+    const sc = BOT_W_ROW * hN + BOT_W_SIZE * sN;
+    if (sc > bestScore) { bestScore = sc; best = b; }
+  }
+  return best;
+}
+
+/* 首发段无重力、走直线，所以直接朝目标中心取角度即可 */
+function aimAtBlock(bl) {
+  if (!bl) { S.aim = 0; return; }
+  const dx = bl.x - GAP.x;
+  const dy = Math.max(1, bl.y - GAP.y);
+  S.aim = clamp(Math.atan2(dx, dy), -Math.PI / 2, Math.PI / 2);
+}
+
+function botStep(realDt) {
+  if (!S.bot || S.state !== "aim" || drag) {
+    S.botTimer = 0;
+    S.botAimed = false;
+    return;
+  }
+  S.botTimer += realDt;
+
+  if (!S.botAimed) {
+    if (S.botTimer >= BOT_AIM_DELAY) {
+      if (S.botPlus && !S.adUsed) addBallsBtn();
+      const t = bestTarget();
+      S.botTarget = t;
+      aimAtBlock(t);
+      S.botAimed = true;
+      S.botTimer = 0;
+    }
+  } else if (S.botTimer >= BOT_FIRE_DELAY) {
+    S.botAimed = false;
+    S.botTimer = 0;
+    launchAll();
+  }
+}
+
+/* ---------------- 更新 ---------------- */
+function update(realDt) {
+  /* 状态切换时重置机器人节奏 */
+  if (S.state !== S.lastState) {
+    S.lastState = S.state;
+    if (S.state === "aim") { S.botTimer = 0; S.botAimed = false; }
+  }
+
+  /* 超时球自动加速：
+     本轮只要出现过“飞太久”的球就上锁，一直快进到本轮全部球回收完毕，
+     避免“慢球回顶→降速→另一颗球超时→再加速”的来回抖动。
+     计时用真实时间，否则加速本身会让球更快“超时”，形成自锁。 */
+  let airborne = 0, anySlow = false;
+  for (let i = 0; i < S.balls.length; i++) {
+    const b = S.balls[i];
+    if (b.state === "fly") {
+      b.real += realDt;
+      airborne++;
+      if (b.real > FAST_TRIGGER) anySlow = true;
+    } else if (b.state === "ret") {
+      airborne++;              // 回收途中也算“没回收完”
+    } else if (b.state === "home") {
+      b.real = 0;
+    }
+  }
+  if (anySlow) S.fastLock = true;
+  if (airborne === 0 && S.launchQueue.length === 0) S.fastLock = false;
+
+  const target = S.fastLock ? FAST_RATE : 1;
+  if (S.rate < target) S.rate = Math.min(target, S.rate + realDt * 3.5);
+  else if (S.rate > target) S.rate = Math.max(target, S.rate - realDt * 2.5);
+
+  const dt = realDt * S.rate;      // 游戏内时间
+  S.t += realDt;                   // 界面动画走真实时间
+  if (S.shake > 0) S.shake = Math.max(0, S.shake - realDt * 46);
+  S.hitSnd = Math.max(0, S.hitSnd - realDt * 26);
+
+  if (S.banner) {
+    S.banner.t += dt;
+    if (S.banner.t > S.banner.dur) S.banner = null;
+  }
+
+  for (let i = 0; i < S.blocks.length; i++) {
+    const b = S.blocks[i];
+    b.y += (b.ty - b.y) * Math.min(1, dt * 16);
+    if (b.flash > 0) b.flash -= dt * 4;
+    if (b.born < 1) b.born = Math.min(1, b.born + dt * 3.6);
+  }
+
+  if (S.launchQueue.length) {
+    for (let i = S.launchQueue.length - 1; i >= 0; i--) {
+      const q = S.launchQueue[i];
+      q.t -= dt;
+      if (q.t <= 0) { fireBall(q.b); S.launchQueue.splice(i, 1); }
+    }
+  }
+
+  const steps = Math.max(1, Math.ceil(dt / SUBSTEP));
+  const sdt = dt / steps;
+  for (let s = 0; s < steps; s++) {
+    for (let i = 0; i < S.balls.length; i++) {
+      const b = S.balls[i];
+      if (b.state === "fly") stepBall(b, sdt);
+      else if (b.state === "ret") moveReturn(b, sdt);
+    }
+  }
+  for (let i = 0; i < S.balls.length; i++) if (S.balls[i].glow > 0) S.balls[i].glow -= dt * 2;
+
+  if (S.blocks.some(b => b.dead)) S.blocks = S.blocks.filter(b => !b.dead);
+
+  for (let i = S.parts.length - 1; i >= 0; i--) {
+    const p = S.parts[i];
+    p.life -= dt;
+    if (p.life <= 0) { S.parts.splice(i, 1); continue; }
+    p.vy += 620 * dt;
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+  }
+  for (let i = S.pops.length - 1; i >= 0; i--) {
+    const p = S.pops[i];
+    p.t += dt;
+    if (p.t > p.dur) S.pops.splice(i, 1);
+  }
+
+  if (S.state === "flying") {
+    if (S.launchQueue.length === 0 && S.balls.every(b => b.state === "home")) {
+      S.homeDelay += dt;
+      if (S.homeDelay > 0.35) { S.homeDelay = 0; finishRound(); }
+    } else {
+      S.homeDelay = 0;
+    }
+  }
+
+  botStep(realDt);
+}
+
+/* ---------------- 绘制工具 ---------------- */
+function polyPath(x, y, R, sides, rot) {
+  ctx.beginPath();
+  for (let i = 0; i < sides; i++) {
+    const a = rot + i * TAU / sides - Math.PI / 2;
+    const px = x + Math.cos(a) * R, py = y + Math.sin(a) * R;
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+}
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+const easeOut = x => 1 - Math.pow(1 - clamp(x, 0, 1), 3);
+
+/* ---------------- 场景绘制 ---------------- */
+function drawField() {
+  // 场地
+  ctx.beginPath();
+  ctx.moveTo(FIELD.l, FIELD.t);
+  ctx.lineTo(FIELD.l, 790);
+  ctx.quadraticCurveTo(225, 822, FIELD.r, 790);
+  ctx.lineTo(FIELD.r, FIELD.t);
+  ctx.lineTo(246, 190);
+  ctx.lineTo(246, 201);
+  ctx.lineTo(204, 201);
+  ctx.lineTo(204, 190);
+  ctx.closePath();
+  ctx.fillStyle = "#060606";
+  ctx.fill();
+
+  // 顶部缺口的光
+  const g = ctx.createRadialGradient(225, 150, 4, 225, 150, 130);
+  g.addColorStop(0, "rgba(120,180,255,0.10)");
+  g.addColorStop(1, "rgba(120,180,255,0)");
+  ctx.fillStyle = g;
+  ctx.fillRect(60, 60, 330, 240);
+
+  // 墙
+  ctx.strokeStyle = "#4b4b4b";
+  ctx.lineWidth = 5;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.beginPath();
+  ctx.moveTo(FIELD.l, FIELD.t);
+  ctx.lineTo(FIELD.l, 790);
+  ctx.moveTo(FIELD.r, FIELD.t);
+  ctx.lineTo(FIELD.r, 790);
+  // 顶部斜坡
+  ctx.moveTo(FIELD.l, FIELD.t);
+  ctx.lineTo(204, 190);
+  ctx.moveTo(FIELD.r, FIELD.t);
+  ctx.lineTo(246, 190);
+  // 缺口小勾
+  ctx.moveTo(204, 190); ctx.lineTo(204, 201);
+  ctx.moveTo(246, 190); ctx.lineTo(246, 201);
+  // 底部
+  ctx.moveTo(FIELD.l, 790);
+  ctx.quadraticCurveTo(225, 822, FIELD.r, 790);
+  ctx.stroke();
+
+  // 虚线死亡线（方块接近顶端时变红闪烁）
+  let topR = 0;
+  for (let i = 0; i < S.blocks.length; i++) {
+    const b = S.blocks[i];
+    if (isBlock(b) && b.r > topR) topR = b.r;
+  }
+  const danger = topR >= 9;
+  ctx.setLineDash([7, 9]);
+  ctx.lineWidth = 2.5;
+  ctx.strokeStyle = danger
+    ? "rgba(255,70,70," + (0.5 + 0.4 * Math.abs(Math.sin(S.t * 4))) + ")"
+    : "#3a3a3a";
+  ctx.beginPath();
+  ctx.moveTo(FIELD.l + 4, LINE_Y);
+  ctx.lineTo(FIELD.r - 4, LINE_Y);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // 回收通道提示
+  ctx.strokeStyle = "rgba(90,140,200,0.16)";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(FIELD.l + 13, 760);
+  ctx.lineTo(FIELD.l + 13, 230);
+  ctx.moveTo(FIELD.r - 13, 760);
+  ctx.lineTo(FIELD.r - 13, 230);
+  ctx.stroke();
+}
+
+function drawBlock(b) {
+  const x = b.x, y = b.y;
+  ctx.save();
+  ctx.translate(x, y);
+  const sc = 0.35 + 0.65 * easeOut(b.born);
+  ctx.scale(sc, sc);
+
+  if (isPick(b)) { drawPick(b); ctx.restore(); return; }
+
+  const t = tier(b.hp);
+  const isBomb = b.type === "bomb";
+  const R = b.R;
+  const sides = b.sides;
+
+  // 用与碰撞体完全相同的顶点绘制
+  function shapePath(scale) {
+    if (sides === 0) {
+      ctx.beginPath();
+      ctx.arc(0, 0, R * scale, 0, TAU);
+      return;
+    }
+    const V = b.verts;
+    ctx.beginPath();
+    for (let i = 0; i < V.length; i++) {
+      const px = V[i].x * scale, py = V[i].y * scale;
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+  }
+
+  ctx.shadowColor = isBomb ? "#FF5C5C" : t.c;
+  ctx.shadowBlur = 14;
+
+  shapePath(1);
+  ctx.fillStyle = isBomb ? "#E03131" : t.c;
+  ctx.fill();
+  ctx.shadowBlur = 0;
+
+  // 内描边
+  shapePath((R - 2.5) / R);
+  ctx.strokeStyle = "rgba(255,255,255,0.28)";
+  ctx.lineWidth = 1.4;
+  ctx.stroke();
+
+  // 受击闪白
+  if (b.flash > 0) {
+    ctx.globalAlpha = clamp(b.flash, 0, 1) * 0.75;
+    shapePath(1);
+    ctx.fillStyle = "#fff";
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+
+  if (isBomb) {
+    // 炸弹图形
+    ctx.beginPath();
+    ctx.arc(0, 2, 7.5, 0, TAU);
+    ctx.fillStyle = "#1b1b1b";
+    ctx.fill();
+    ctx.strokeStyle = "#ffd0d0";
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(4, -5);
+    ctx.quadraticCurveTo(10, -12, 6, -16);
+    ctx.strokeStyle = "#ffd0d0";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(6, -17, 2.6, 0, TAU);
+    ctx.fillStyle = "#FFE066";
+    ctx.fill();
+  } else {
+    // 数字（位数越多字号越小，保证不溢出方块）
+    const hp = b.hp;
+    const digits = String(hp).length;
+    let size = digits >= 5 ? 10 : digits === 4 ? 11.5 : digits === 3 ? 14 : digits === 2 ? 17 : 20;
+    if (b.shape === "triangle") size *= 0.92;
+    ctx.fillStyle = "rgba(0,0,0,0.82)";
+    ctx.font = "700 " + size + "px 'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(String(hp), 0, 1);
+  }
+  ctx.restore();
+}
+
+function drawPick(b) {
+  const add = b.type === "add";
+  const col = add ? "#9BE15D" : "#5AD1FF";
+  ctx.save();
+  ctx.rotate(S.t * 0.6);
+  ctx.beginPath();
+  ctx.arc(0, 0, 16.5, 0, TAU);
+  ctx.setLineDash([5, 5]);
+  ctx.lineWidth = 2.4;
+  ctx.strokeStyle = col;
+  ctx.shadowColor = col;
+  ctx.shadowBlur = 10;
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.shadowBlur = 0;
+  ctx.restore();
+
+  ctx.beginPath();
+  ctx.arc(0, 0, 11, 0, TAU);
+  ctx.fillStyle = add ? "rgba(155,225,93,0.18)" : "rgba(90,209,255,0.18)";
+  ctx.fill();
+
+  ctx.fillStyle = col;
+  if (add) {
+    ctx.fillRect(-6.5, -1.8, 13, 3.6);
+    ctx.fillRect(-1.8, -6.5, 3.6, 13);
+  } else {
+    ctx.font = "700 11px 'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("×2", 0, 1);
+  }
+}
+
+function drawBall(b, ghost) {
+  ctx.save();
+  if (ghost) {
+    ctx.globalAlpha = 0.55;
+    ctx.translate(b.x, b.y);
+    ctx.scale(0.62, 0.62);
+    ctx.translate(-b.x, -b.y);
+  }
+  ctx.shadowColor = "#ffffff";
+  ctx.shadowBlur = 12;
+  ctx.beginPath();
+  ctx.arc(b.x, b.y, b.r, 0, TAU);
+  ctx.fillStyle = "#ffffff";
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  if (b.level === 2) {
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, b.r + 3.6, 0, TAU);
+    ctx.strokeStyle = "#22D3EE";
+    ctx.lineWidth = 2.4;
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, b.r + 6.6, 0, TAU);
+    ctx.strokeStyle = "rgba(34,211,238,0.35)";
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawHomeBalls() {
+  const home = S.balls.filter(b => b.state === "home");
+  if (!home.length) return;
+  const n = Math.min(home.length, 9);
+  for (let i = 0; i < n; i++) {
+    const col = i % 3, row = (i / 3) | 0;
+    const x = GAP.x + (col - 1) * 17;
+    const y = 150 + row * 16;
+    ctx.save();
+    ctx.globalAlpha = 0.95;
+    ctx.shadowColor = "#fff";
+    ctx.shadowBlur = 10;
+    ctx.beginPath();
+    ctx.arc(x, y, 7, 0, TAU);
+    ctx.fillStyle = "#fff";
+    ctx.fill();
+    ctx.restore();
+  }
+  if (home.length > 9) {
+    ctx.fillStyle = "#9ad";
+    ctx.font = "600 11px system-ui,sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("+" + (home.length - 9), GAP.x + 34, 150);
+  }
+}
+
+function drawAim() {
+  if (S.state !== "aim") return;
+  const dx = Math.sin(S.aim), dy = Math.cos(S.aim);
+  let x = GAP.x, y = GAP.y + 4;
+  let ex = x, ey = y, hitBlock = false;
+  ctx.save();
+  for (let i = 0; i < 300; i++) {
+    x += dx * 4;
+    y += dy * 4;
+    if (x < FIELD.l + BALL_R || x > FIELD.r - BALL_R || y > FIELD.b - 6 || y < 58) break;
+    let blocked = false;
+    for (let k = 0; k < S.blocks.length; k++) {
+      const b = S.blocks[k];
+      if (b.dead) continue;
+      if (pointInBlock(b, x, y)) { blocked = true; break; }
+    }
+    ex = x; ey = y;
+    if (blocked) { hitBlock = true; break; }
+    if (i % 3 === 0) {
+      ctx.beginPath();
+      ctx.arc(x, y, 2.2, 0, TAU);
+      ctx.fillStyle = "rgba(255,255,255," + Math.max(0.12, 0.55 - i * 0.0016) + ")";
+      ctx.fill();
+    }
+  }
+  // 首次撞击点
+  if (hitBlock) {
+    ctx.beginPath();
+    ctx.arc(ex, ey, 6, 0, TAU);
+    ctx.strokeStyle = "rgba(255,255,255,0.55)";
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+  }
+  // 发射口箭头
+  ctx.translate(GAP.x, GAP.y + 10);
+  ctx.rotate(S.aim);
+  ctx.beginPath();
+  ctx.moveTo(0, 12);
+  ctx.lineTo(-6, -2);
+  ctx.lineTo(6, -2);
+  ctx.closePath();
+  ctx.fillStyle = "rgba(255,255,255,0.85)";
+  ctx.fill();
+  ctx.restore();
+}
+
+/* ---------------- HUD ---------------- */
+function drawIconBot(x, y, r) {
+  const on = S.bot;
+  ctx.beginPath(); ctx.arc(x, y, r, 0, TAU);
+  ctx.fillStyle = on ? "rgba(124,255,107,0.16)" : "#242424";
+  ctx.fill();
+  if (on) {
+    ctx.strokeStyle = "#7CFF6B";
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+  }
+  const col = on ? "#7CFF6B" : "#d8d8d8";
+  // 天线
+  ctx.strokeStyle = col;
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.moveTo(x, y - 5.5);
+  ctx.lineTo(x, y - 9);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(x, y - 10, 1.7, 0, TAU);
+  ctx.fillStyle = col;
+  ctx.fill();
+  // 头
+  roundRect(x - 7.5, y - 6, 15, 12, 3.5);
+  ctx.fillStyle = col;
+  ctx.fill();
+  // 眼睛
+  ctx.fillStyle = on ? "#0c1a09" : "#242424";
+  ctx.fillRect(x - 4.2, y - 2.2, 2.6, 2.6);
+  ctx.fillRect(x + 1.6, y - 2.2, 2.6, 2.6);
+}
+
+function drawBotChip() {
+  if (!S.bot) return;
+  const x = 202, y = 34, w = 116, h = 30;
+  roundRect(x, y, w, h, 15);
+  ctx.fillStyle = "rgba(255,255,255,0.06)";
+  ctx.fill();
+  ctx.strokeStyle = "rgba(255,255,255,0.12)";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  // 勾选框
+  const bx = x + 10, by = y + 9;
+  roundRect(bx, by, 12, 12, 3);
+  ctx.strokeStyle = S.botPlus ? "#7CFF6B" : "#555";
+  ctx.lineWidth = 1.4;
+  ctx.stroke();
+  if (S.botPlus) {
+    ctx.beginPath();
+    ctx.moveTo(bx + 2.6, by + 6.2);
+    ctx.lineTo(bx + 5.2, by + 9);
+    ctx.lineTo(bx + 9.6, by + 3.4);
+    ctx.strokeStyle = "#7CFF6B";
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+  }
+
+  ctx.fillStyle = S.botPlus ? "#cfe9c6" : "#6a6a6a";
+  ctx.font = "600 11px 'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText("自动 +5 球", bx + 18, y + h / 2 + 0.5);
+}
+
+function drawIconPause(x, y, r) {
+  ctx.beginPath(); ctx.arc(x, y, r, 0, TAU);
+  ctx.fillStyle = "#242424"; ctx.fill();
+  ctx.fillStyle = "#d8d8d8";
+  ctx.fillRect(x - 5.5, y - 6.5, 4, 13);
+  ctx.fillRect(x + 1.5, y - 6.5, 4, 13);
+}
+function drawIconSound(x, y, r) {
+  ctx.beginPath(); ctx.arc(x, y, r, 0, TAU);
+  ctx.fillStyle = "#242424"; ctx.fill();
+  ctx.fillStyle = "#d8d8d8";
+  ctx.beginPath();
+  ctx.moveTo(x - 6, y - 3);
+  ctx.lineTo(x - 2, y - 3);
+  ctx.lineTo(x + 3, y - 7);
+  ctx.lineTo(x + 3, y + 7);
+  ctx.lineTo(x - 2, y + 3);
+  ctx.lineTo(x - 6, y + 3);
+  ctx.closePath();
+  ctx.fill();
+  if (S.muted) {
+    ctx.strokeStyle = "#ff6b6b"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(x - 7, y + 7); ctx.lineTo(x + 7, y - 7); ctx.stroke();
+  } else {
+    ctx.strokeStyle = "#d8d8d8"; ctx.lineWidth = 1.6;
+    ctx.beginPath(); ctx.arc(x + 3, y, 5.5, -0.9, 0.9); ctx.stroke();
+  }
+}
+function drawIconHelp(x, y, r) {
+  ctx.beginPath(); ctx.arc(x, y, r, 0, TAU);
+  ctx.fillStyle = "#242424"; ctx.fill();
+  ctx.fillStyle = "#d8d8d8";
+  ctx.font = "700 17px system-ui,sans-serif";
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillText("?", x, y + 1);
+}
+function drawBadge(x, y, n) {
+  ctx.beginPath();
+  ctx.arc(x, y, 10, 0, TAU);
+  ctx.fillStyle = n > 0 ? "#E23B3B" : "#3a3a3a";
+  ctx.fill();
+  ctx.fillStyle = "#fff";
+  ctx.font = "700 12px system-ui,sans-serif";
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillText(String(n), x, y + 0.5);
+}
+
+function drawFastBadge() {
+  const txt = "加速 ×" + S.rate.toFixed(1);
+  ctx.save();
+  ctx.font = "700 12px 'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+  const w = ctx.measureText(txt).width + 40;
+  const x = 225 - w / 2, y = 84;
+  roundRect(x, y, w, 26, 13);
+  ctx.fillStyle = "rgba(255,214,10,0.14)";
+  ctx.fill();
+  ctx.strokeStyle = "rgba(255,214,10,0.55)";
+  ctx.lineWidth = 1.2;
+  ctx.stroke();
+
+  // 双箭头
+  ctx.fillStyle = "#FFD84A";
+  for (let i = 0; i < 2; i++) {
+    const bx = x + 12 + i * 9;
+    ctx.beginPath();
+    ctx.moveTo(bx, y + 8);
+    ctx.lineTo(bx + 7, y + 13);
+    ctx.lineTo(bx, y + 18);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  ctx.fillStyle = "#FFE066";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText(txt, x + 32, y + 14);
+  ctx.restore();
+}
+
+function drawHUD() {
+  // 顶栏
+  drawIconPause(36, 52, 20);
+  drawIconSound(86, 52, 18);
+  drawIconHelp(132, 52, 18);
+  drawIconBot(180, 52, 18);
+  drawBotChip();
+
+  ctx.textAlign = "right";
+  ctx.textBaseline = "alphabetic";
+  ctx.fillStyle = "#fff";
+  ctx.font = "700 32px 'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+  ctx.fillText(String(S.score), 414, 52);
+  ctx.fillStyle = "#7c7c7c";
+  ctx.font = "500 12px 'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+  ctx.fillText(modeCfg().name + " ×" + fmtMult(multAt(S.level)) + " · 第 " + S.level +
+    " 关 · 球 ×" + S.balls.length, 414, 74);
+
+  // 状态提示
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#6a6a6a";
+  ctx.font = "500 12px 'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+  if (S.state === "aim") ctx.fillText("按住拖动瞄准 · 松手发射", 225, 826);
+  else if (S.state === "flying") ctx.fillText("球回收中…", 225, 826);
+  else if (S.state === "clear") ctx.fillText("过关结算…", 225, 826);
+
+  // 加速指示
+  if (S.rate > 1.02) drawFastBadge();
+
+  // 左下 炸弹
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(64, 874, 31, 0, TAU);
+  ctx.fillStyle = "#1d1d1d";
+  ctx.fill();
+  ctx.strokeStyle = S.bomb > 0 ? "rgba(124,255,107,0.75)" : "#333";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  // 炸弹图标（绿）
+  const bon = S.bomb > 0;
+  const bg1 = ctx.createRadialGradient(59, 870, 2, 64, 877, 14);
+  bg1.addColorStop(0, bon ? "#A8FF9A" : "#4a4a4a");
+  bg1.addColorStop(0.55, bon ? "#5CE04A" : "#3a3a3a");
+  bg1.addColorStop(1, bon ? "#1E7A2E" : "#2a2a2a");
+  ctx.beginPath();
+  ctx.arc(64, 877, 12, 0, TAU);
+  ctx.fillStyle = bg1;
+  ctx.fill();
+  ctx.beginPath();
+  ctx.ellipse(59.5, 871.5, 3.8, 2.6, -0.7, 0, TAU);
+  ctx.fillStyle = bon ? "rgba(255,255,255,0.65)" : "rgba(255,255,255,0.10)";
+  ctx.fill();
+  // 引信口
+  ctx.beginPath();
+  ctx.moveTo(70, 868);
+  ctx.lineTo(76, 864);
+  ctx.lineTo(78, 868);
+  ctx.lineTo(72, 872);
+  ctx.closePath();
+  ctx.fillStyle = bon ? "#2FA84F" : "#333";
+  ctx.fill();
+  // 引信
+  ctx.beginPath();
+  ctx.moveTo(75, 865);
+  ctx.quadraticCurveTo(80, 860, 77, 854);
+  ctx.strokeStyle = bon ? "#C9FFB8" : "#3f3f3f";
+  ctx.lineWidth = 2;
+  ctx.lineCap = "round";
+  ctx.stroke();
+  // 火花
+  ctx.beginPath();
+  ctx.arc(77, 852.5, 3, 0, TAU);
+  ctx.fillStyle = bon ? "#FFE066" : "#3f3f3f";
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(77, 852.5, 5.5, 0, TAU);
+  ctx.fillStyle = bon ? "rgba(255,224,102,0.22)" : "rgba(0,0,0,0)";
+  ctx.fill();
+  ctx.restore();
+  drawBadge(84, 892, S.bomb);
+  ctx.fillStyle = "#5f5f5f";
+  ctx.font = "500 11px 'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText("炸弹", 64, 926);
+
+  // 右下 闪电
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(386, 874, 31, 0, TAU);
+  ctx.fillStyle = "#1d1d1d";
+  ctx.fill();
+  ctx.strokeStyle = S.bolt > 0 ? "rgba(255,214,10,0.75)" : "#333";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(390, 856);
+  ctx.lineTo(376, 878);
+  ctx.lineTo(385, 878);
+  ctx.lineTo(381, 892);
+  ctx.lineTo(396, 869);
+  ctx.lineTo(387, 869);
+  ctx.closePath();
+  ctx.fillStyle = S.bolt > 0 ? "#FFD60A" : "#3f3f3f";
+  ctx.fill();
+  ctx.restore();
+  drawBadge(406, 892, S.bolt);
+  ctx.fillStyle = "#5f5f5f";
+  ctx.fillText("闪电", 386, 926);
+
+  // +5 球按钮
+  const r = BTN.plus;
+  ctx.save();
+  if (S.adUsed) {
+    roundRect(r.x, r.y, r.w, r.h, 23);
+    ctx.fillStyle = "#1e1e1e";
+    ctx.fill();
+    ctx.strokeStyle = "#333";
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.fillStyle = "#555";
+    ctx.font = "700 16px 'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText("已领取", 225, r.y + r.h / 2);
+  } else {
+    const g = ctx.createLinearGradient(0, r.y, 0, r.y + r.h);
+    g.addColorStop(0, "#FFD84A");
+    g.addColorStop(1, "#F0A800");
+    roundRect(r.x, r.y, r.w, r.h, 23);
+    ctx.fillStyle = g;
+    ctx.fill();
+    // 左侧三角
+    ctx.beginPath();
+    ctx.moveTo(r.x - 12, r.y + r.h / 2);
+    ctx.lineTo(r.x + 2, r.y + 10);
+    ctx.lineTo(r.x + 2, r.y + r.h - 10);
+    ctx.closePath();
+    ctx.fillStyle = "#F0A800";
+    ctx.fill();
+    ctx.fillStyle = "#5a3d00";
+    ctx.font = "700 19px 'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText("+5 球", 225, r.y + r.h / 2 + 1);
+    // 免费角标
+    roundRect(r.x + r.w - 34, r.y - 14, 40, 18, 9);
+    ctx.fillStyle = "#E23B3B";
+    ctx.fill();
+    ctx.fillStyle = "#fff";
+    ctx.font = "700 10px 'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+    ctx.fillText("免费", r.x + r.w - 14, r.y - 5);
+  }
+  ctx.restore();
+}
+
+/* ---------------- 横幅 / 覆盖层 ---------------- */
+function drawBanner() {
+  if (!S.banner) return;
+  const b = S.banner;
+  const p = b.t / b.dur;
+  const a = p < 0.15 ? p / 0.15 : p > 0.75 ? (1 - p) / 0.25 : 1;
+  ctx.save();
+  ctx.globalAlpha = clamp(a, 0, 1);
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.shadowColor = "rgba(0,0,0,0.95)";
+  ctx.shadowBlur = 20;
+  ctx.fillStyle = "#fff";
+  ctx.font = "700 23px 'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+  ctx.fillText(b.text, 225, 330);
+  if (b.sub) {
+    ctx.fillStyle = "#9ae6b4";
+    ctx.font = "600 13px 'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+    ctx.fillText(b.sub, 225, 360);
+  }
+  ctx.restore();
+}
+
+function drawPanel(x, y, w, h) {
+  ctx.save();
+  ctx.shadowColor = "rgba(0,0,0,0.7)";
+  ctx.shadowBlur = 30;
+  roundRect(x, y, w, h, 20);
+  ctx.fillStyle = "rgba(14,14,14,0.97)";
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = "rgba(255,255,255,0.12)";
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawButton(r, label, primary) {
+  roundRect(r.x, r.y, r.w, r.h, 14);
+  if (primary) {
+    const g = ctx.createLinearGradient(0, r.y, 0, r.y + r.h);
+    g.addColorStop(0, "#FFD84A");
+    g.addColorStop(1, "#F0A800");
+    ctx.fillStyle = g;
+  } else {
+    ctx.fillStyle = "#232323";
+  }
+  ctx.fill();
+  ctx.fillStyle = primary ? "#3a2600" : "#ddd";
+  ctx.font = "700 18px 'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(label, r.x + r.w / 2, r.y + r.h / 2 + 1);
+}
+
+function drawMenu() {
+  ctx.fillStyle = "#000";
+  ctx.fillRect(0, 0, W, H);
+
+  const g = ctx.createRadialGradient(225, 240, 10, 225, 240, 340);
+  g.addColorStop(0, "rgba(80,130,255,0.16)");
+  g.addColorStop(1, "rgba(80,130,255,0)");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  // 漂浮方块装饰
+  const cols = ["#FFB020", "#2BE52B", "#2E90FA", "#B15CFF", "#22D3EE"];
+  for (let i = 0; i < 10; i++) {
+    const a = i * 2.3999 + S.t * 0.18;
+    const rr = 120 + (i % 4) * 46;
+    const x = 225 + Math.cos(a) * rr * 1.15;
+    const y = 300 + Math.sin(a) * rr * 0.62;
+    ctx.save();
+    ctx.globalAlpha = 0.09 + (i % 3) * 0.035;
+    ctx.translate(x, y);
+    ctx.rotate(a * 0.6);
+    const sides = [3, 4, 5, 0][i % 4];
+    const R = 11 + (i % 3) * 5;
+    if (sides === 0) { ctx.beginPath(); ctx.arc(0, 0, R, 0, TAU); }
+    else polyPath(0, 0, R, sides, 0);
+    ctx.fillStyle = cols[i % cols.length];
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // 标题
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.shadowColor = "rgba(120,180,255,0.6)";
+  ctx.shadowBlur = 26;
+  ctx.fillStyle = "#fff";
+  ctx.font = "800 44px 'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+  ctx.fillText("物理弹球", 225, 182);
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = "#8a8a8a";
+  ctx.font = "500 13px 'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+  ctx.fillText("无广告复刻版", 225, 220);
+
+  // 难度按钮
+  for (let i = 0; i < 3; i++) {
+    const k = MODE_KEYS[i];
+    const m = MODES[k];
+    const r = MODE_BTN[i];
+    roundRect(r.x, r.y, r.w, r.h, 16);
+    ctx.fillStyle = "#131313";
+    ctx.fill();
+    ctx.strokeStyle = m.c;
+    ctx.globalAlpha = 0.5;
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+
+    roundRect(r.x + 12, r.y + 15, 5, r.h - 30, 2.5);
+    ctx.fillStyle = m.c;
+    ctx.fill();
+
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#fff";
+    ctx.font = "700 21px 'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+    ctx.fillText(m.name, r.x + 30, r.y + 26);
+    ctx.fillStyle = "#8a8a8a";
+    ctx.font = "500 12px 'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+    ctx.fillText(m.desc, r.x + 30, r.y + 50);
+
+    ctx.textAlign = "right";
+    ctx.fillStyle = "#7c7c7c";
+    ctx.font = "500 11px 'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+    ctx.fillText("最高 " + (S.bests[k] || 0), r.x + r.w - 22, r.y + 24);
+
+    for (let d = 0; d < 3; d++) {
+      const bx = r.x + r.w - 22 - (2 - d) * 10;
+      roundRect(bx, r.y + 40, 7, 15, 2);
+      ctx.fillStyle = d <= i ? m.c : "#2a2a2a";
+      ctx.fill();
+    }
+  }
+
+  drawMultSlider();
+
+  // 玩法说明
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = "#9aa4b2";
+  ctx.font = "600 14px 'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+  ctx.fillText("玩法说明", 225, 679);
+  ctx.strokeStyle = "rgba(255,255,255,0.18)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(160, 692);
+  ctx.lineTo(290, 692);
+  ctx.stroke();
+
+  ctx.fillStyle = "#4a4a4a";
+  ctx.font = "500 12px 'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+  ctx.fillText("按住拖动瞄准 · 松手发射", 225, 730);
+}
+
+/* 数字倍率滑块 */
+function drawMultSlider() {
+  roundRect(70, 528, 310, 118, 16);
+  ctx.fillStyle = "#0f0f0f";
+  ctx.fill();
+  ctx.strokeStyle = "rgba(255,255,255,0.08)";
+  ctx.lineWidth = 1.2;
+  ctx.stroke();
+
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = "#d8d8d8";
+  ctx.font = "600 14px 'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+  ctx.fillText("数字倍率", 92, 552);
+
+  ctx.textAlign = "right";
+  ctx.fillStyle = "#FFD84A";
+  ctx.font = "700 17px 'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+  ctx.fillText("第10关 ×" + fmtMult(S.mult), 358, 552);
+
+  // 轨道
+  const t = (S.mult - MULT_MIN) / (MULT_MAX - MULT_MIN);
+  roundRect(SLIDER.x, SLIDER.y - 5, SLIDER.w, 10, 5);
+  ctx.fillStyle = "#262626";
+  ctx.fill();
+
+  const kx = SLIDER.x + t * SLIDER.w;
+  roundRect(SLIDER.x, SLIDER.y - 5, Math.max(10, kx - SLIDER.x), 10, 5);
+  const g = ctx.createLinearGradient(SLIDER.x, 0, SLIDER.x + SLIDER.w, 0);
+  g.addColorStop(0, "#F0A800");
+  g.addColorStop(1, "#FFD84A");
+  ctx.fillStyle = g;
+  ctx.fill();
+
+  // 刻度点
+  for (let i = 0; i <= 6; i++) {
+    const px = SLIDER.x + (i / 6) * SLIDER.w;
+    ctx.beginPath();
+    ctx.arc(px, SLIDER.y, 1.4, 0, TAU);
+    ctx.fillStyle = "rgba(255,255,255,0.22)";
+    ctx.fill();
+  }
+
+  // 滑块
+  ctx.beginPath();
+  ctx.arc(kx, SLIDER.y, SLIDER.knob + 3, 0, TAU);
+  ctx.fillStyle = "rgba(255,216,74,0.18)";
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(kx, SLIDER.y, SLIDER.knob, 0, TAU);
+  ctx.fillStyle = "#FFD84A";
+  ctx.fill();
+  ctx.strokeStyle = "#fff";
+  ctx.lineWidth = 1.6;
+  ctx.stroke();
+
+  // 端点标注
+  ctx.textAlign = "left";
+  ctx.fillStyle = "#555";
+  ctx.font = "500 10px 'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+  ctx.fillText("×1", SLIDER.x, SLIDER.y + 22);
+  ctx.textAlign = "right";
+  ctx.fillText("×" + MULT_MAX, SLIDER.x + SLIDER.w, SLIDER.y + 22);
+
+  // 效果预览
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#6f6f6f";
+  ctx.font = "500 11px 'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+  ctx.fillText("基准 " + Math.round(avgHP(1)) + " → " + Math.round(avgHP(10)) +
+    "（" + modeCfg().name + " · 上下浮动）", 225, 628);
+}
+
+function drawOverlay() {
+  if (S.state === "paused") {
+    ctx.fillStyle = "rgba(0,0,0,0.72)";
+    ctx.fillRect(0, 0, W, H);
+    drawPanel(60, 330, 330, 300);
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = "#fff";
+    ctx.font = "700 28px 'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+    ctx.fillText("已暂停", 225, 382);
+    ctx.fillStyle = "#8a8a8a";
+    ctx.font = "500 13px 'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+    ctx.fillText(modeCfg().name + " · 第 " + S.level + " 关 · " + S.score + " 分", 225, 414);
+    drawButton(BTN.resume, "继续", true);
+    drawButton(BTN.restart, "重新开始", false);
+    drawButton(BTN.pmenu, "换难度", false);
+    return;
+  }
+
+  if (S.state === "over") {
+    ctx.fillStyle = "rgba(0,0,0,0.78)";
+    ctx.fillRect(0, 0, W, H);
+    drawPanel(60, 285, 330, 380);
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = "#FF5C5C";
+    ctx.font = "700 30px 'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+    ctx.fillText("游戏结束", 225, 342);
+    ctx.fillStyle = "#8a8a8a";
+    ctx.font = "500 13px 'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+    ctx.fillText(modeCfg().name + " · 方块顶到了最上方", 225, 374);
+    ctx.fillStyle = "#fff";
+    ctx.font = "700 44px 'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+    ctx.fillText(String(S.score), 225, 438);
+    ctx.fillStyle = "#7c7c7c";
+    ctx.font = "500 13px 'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+    ctx.fillText("最高分 " + S.best + " · 到达第 " + S.level + " 关", 225, 476);
+    drawButton(BTN.again, "再来一局", true);
+    drawButton(BTN.change, "换难度", false);
+    return;
+  }
+
+  if (S.state === "help") {
+    ctx.fillStyle = "rgba(0,0,0,0.9)";
+    ctx.fillRect(0, 0, W, H);
+    drawPanel(24, 40, 402, 870);
+    ctx.textAlign = "left";
+    ctx.textBaseline = "alphabetic";
+    ctx.fillStyle = "#fff";
+    ctx.font = "700 20px 'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+    ctx.fillText("玩法说明", 48, 80);
+
+    const lines = [
+      ["【核心循环】", "#FFD84A"],
+      ["球从顶部缺口落下，在方块间弹射；", "#cfcfcf"],
+      ["落到底部后从左右两侧通道回收至顶部。", "#cfcfcf"],
+      ["每撞 1 次数字 -1，减到 0 方块碎裂得分。", "#cfcfcf"],
+      ["所有球回收完毕 → 全体方块上移 1 行，", "#cfcfcf"],
+      ["底部补 1 行新方块；方块碰到顶部虚线即结束。", "#cfcfcf"],
+      ["清空全部方块 → +300 分、球 +2。", "#cfcfcf"],
+      ["每 6 波升 1 关：球 +1、炸弹 +1、闪电 +1。", "#cfcfcf"],
+      ["有球飞太久时自动加速，回到顶部后恢复正常速度。", "#cfcfcf"],
+      ["", "#cfcfcf"],
+      ["【发射】", "#FFD84A"],
+      ["方向覆盖下半 180°，可以近乎贴墙平射。", "#cfcfcf"],
+      ["首次撞击前不受重力、走直线（虚线就是这条直线），", "#cfcfcf"],
+      ["撞到东西之后才开始受重力下坠。", "#cfcfcf"],
+      ["", "#cfcfcf"],
+      ["【难度】", "#FFD84A"],
+      ["简单 / 普通 / 困难：方块数字平均值依次升高。", "#cfcfcf"],
+      ["数字倍率滑块：第 1 关不变，到第 10 关放大到设定倍数。", "#cfcfcf"],
+      ["每块在“基础数字”上下浮动：多数贴近，少量偏小，偶尔约 2 倍。", "#cfcfcf"],
+      ["", "#cfcfcf"],
+      ["【场上道具】", "#FFD84A"],
+      ["×2 圈：1 号球升为 2 号球（每撞 -2）。", "#cfcfcf"],
+      ["＋ 圈：分裂出 1 个新球。", "#cfcfcf"],
+      ["2 号球碰到任意道具，都只分裂 1 个新的 1 号球。", "#cfcfcf"],
+      ["形状就是真实碰撞体（圆/方/五边/三角），只影响反弹方向。", "#cfcfcf"],
+      ["", "#cfcfcf"],
+      ["【技能】", "#FFD84A"],
+      ["炸弹：随机方块变炸弹，爆炸波及周围。", "#cfcfcf"],
+      ["闪电：删掉最底 1 行，其余方块下移 1 行。", "#cfcfcf"],
+      ["", "#cfcfcf"],
+      ["【托管机器人】", "#FFD84A"],
+      ["点顶栏机器人图标开启，自动瞄准并发射。", "#cfcfcf"],
+      ["目标评分 = 高度×1.0 + 数字×0.45（各自归一化），", "#cfcfcf"],
+      ["取分最高的方块；命中后目标会用绿圈标出。", "#cfcfcf"],
+      ["顶部“自动 +5 球”勾选框决定是否代领 +5 球。", "#cfcfcf"],
+      ["", "#cfcfcf"],
+      ["【操作】", "#FFD84A"],
+      ["按住拖动瞄准，松手发射；← → 微调，空格发射。", "#cfcfcf"],
+      ["", "#cfcfcf"],
+      ["本作无广告：+5 球每关免费领 1 次，技能靠闯关获得。", "#9ae6b4"]
+    ];
+    let y = 118;
+    for (let i = 0; i < lines.length; i++) {
+      ctx.fillStyle = lines[i][1];
+      ctx.font = (lines[i][1] === "#FFD84A" ? "700 13px " : "500 12.5px ") +
+        "'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+      ctx.fillText(lines[i][0], 48, y);
+      y += 18.5;
+    }
+    drawButton(BTN.close, "知道了", true);
+    return;
+  }
+}
+
+/* ---------------- 主渲染 ---------------- */
+function render() {
+  if (S.state === "menu") { drawMenu(); return; }
+  ctx.save();
+  ctx.fillStyle = "#000";
+  ctx.fillRect(0, 0, W, H);
+  if (S.shake > 0) ctx.translate(rnd(-1, 1) * S.shake, rnd(-1, 1) * S.shake);
+
+  drawField();
+
+  // 回收中的球（在方块下面）
+  for (let i = 0; i < S.balls.length; i++) {
+    if (S.balls[i].state === "ret") drawBall(S.balls[i], true);
+  }
+
+  for (let i = 0; i < S.blocks.length; i++) if (!S.blocks[i].dead) drawBlock(S.blocks[i]);
+
+  // 托管目标高亮
+  if (S.bot && S.botTarget && !S.botTarget.dead && S.state === "aim") {
+    const t = S.botTarget;
+    const pulse = 0.55 + 0.35 * Math.abs(Math.sin(S.t * 5));
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(t.x, t.y, 27 + Math.sin(S.t * 5) * 2, 0, TAU);
+    ctx.strokeStyle = "rgba(124,255,107," + pulse + ")";
+    ctx.lineWidth = 2;
+    ctx.setLineDash([6, 5]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
+
+  for (let i = 0; i < S.balls.length; i++) {
+    if (S.balls[i].state === "fly") drawBall(S.balls[i], false);
+  }
+
+  // 粒子
+  for (let i = 0; i < S.parts.length; i++) {
+    const p = S.parts[i];
+    ctx.globalAlpha = clamp(p.life / p.max, 0, 1);
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x - p.size / 2, p.y - p.size / 2, p.size, p.size);
+  }
+  ctx.globalAlpha = 1;
+
+  drawHomeBalls();
+  drawAim();
+
+  // 飘字
+  for (let i = 0; i < S.pops.length; i++) {
+    const p = S.pops[i];
+    const k = p.t / p.dur;
+    ctx.globalAlpha = 1 - k;
+    ctx.fillStyle = p.color;
+    ctx.font = "700 15px 'PingFang SC','Microsoft YaHei',system-ui,sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(p.text, p.x, p.y - k * 36);
+  }
+  ctx.globalAlpha = 1;
+
+  ctx.restore();
+
+  drawBanner();
+  drawHUD();
+  drawOverlay();
+  if (S.dbg) {
+    let h = 0, f = 0, r = 0;
+    for (let i = 0; i < S.balls.length; i++) {
+      const st = S.balls[i].state;
+      if (st === "home") h++; else if (st === "fly") f++; else r++;
+    }
+    ctx.fillStyle = "#00ff88";
+    ctx.font = "12px monospace";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "alphabetic";
+    ctx.fillText("home" + h + " fly" + f + " ret" + r + " q" + S.launchQueue.length +
+      " st:" + S.state + " blk" + S.blocks.length +
+      " rate" + S.rate.toFixed(2), 8, 944);
+  }
+  if (S.err) {
+    ctx.fillStyle = "#ff5555";
+    ctx.font = "12px monospace";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    ctx.fillText(String(S.err).slice(0, 64), 8, 6);
+  }
+}
+
+/* ---------------- 主循环 ---------------- */
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if (S.state !== "paused" && S.state !== "help" && S.state !== "over" && S.state !== "menu") update(dt);
+  else { S.t += dt; }
+  render();
+  requestAnimationFrame(loop);
+}
+
+/* ---------------- 启动 ---------------- */
+window.addEventListener("error", function (e) { S.err = e.message; });
+
+const qs = location.search;
+const mm = qs.match(/mode=(easy|normal|hard)/);
+const multM = qs.match(/mult=([\d.]+)/);
+if (multM) S.mult = clamp(parseFloat(multM[1]) || 1, MULT_MIN, MULT_MAX);
+const fastM = qs.match(/fast=([\d.]+)/);
+if (fastM) FAST_TRIGGER = Math.max(0.2, parseFloat(fastM[1]) || 5.5);
+if (qs.indexOf("bot") >= 0) S.bot = true;
+const autoStart = !!mm || qs.indexOf("sim") >= 0 || qs.indexOf("auto") >= 0 || qs.indexOf("tap") >= 0;
+if (autoStart) newGame(mm ? mm[1] : "normal");
+else S.state = "menu";
+
+if (qs.indexOf("dbg") >= 0) S.dbg = true;
+if (qs.indexOf("forcemenu") >= 0) S.state = "menu";
+
+/* 调试：?lv=N 直接跳到第 N 关，便于检查数字倍率曲线 */
+const lvM = qs.match(/lv=(\d+)/);
+if (lvM && autoStart) {
+  S.level = Math.max(1, parseInt(lvM[1], 10));
+  S.blocks = [];
+  spawnRowAt(0);
+  spawnRowAt(1);
+  S.banner = { text: "第 " + S.level + " 关", sub: "", t: 0, dur: 1.2 };
+}
+
+/* 调试：?sim=N 快速模拟 N 帧（1/60 秒/帧），用于无头验证 */
+const simM = qs.match(/sim=(\d+)/);
+const simAimM = qs.match(/simaim=(-?[\d.]+)/);
+const simAim = simAimM ? parseFloat(simAimM[1]) : null;
+if (simM) {
+  const n = Math.min(9000, parseInt(simM[1], 10));
+  try {
+    for (let i = 0; i < n; i++) {
+      if (S.state === "aim" && !S.bot) {
+        if (!S.adUsed) addBallsBtn();
+        let topR = 0;
+        for (let k = 0; k < S.blocks.length; k++) {
+          const bb = S.blocks[k];
+          if (isBlock(bb) && bb.r > topR) topR = bb.r;
+        }
+        if (topR >= 8 && S.bolt > 0) useBolt();
+        else if (topR >= 9 && S.bomb > 0) useBomb();
+        S.aim = simAim !== null ? simAim : rnd(-0.35, 0.35);
+        launchAll();
+      }
+      update(1 / 60);
+    }
+  } catch (err) {
+    S.err = err && err.message ? err.message : String(err);
+  }
+}
+
+/* 调试：?auto 自动发射，便于截图检查 */
+if (qs.indexOf("auto") >= 0) {
+  setInterval(() => { if (S.state === "aim") { S.aim = rnd(-0.25, 0.25); launchAll(); } }, 2200);
+  setTimeout(() => { if (S.state === "aim") { S.aim = 0.18; launchAll(); } }, 700);
+}
+if (qs.indexOf("help") >= 0) { S.prevState = S.state; S.state = "help"; }
+
+/* 调试：?tap=x,y 模拟一次触摸瞄准发射 */
+const tapM = qs.match(/tap=([\d.]+),([\d.]+)/);
+if (tapM) {
+  setTimeout(function () {
+    const r = cv.getBoundingClientRect();
+    const cx = r.left + parseFloat(tapM[1]) / W * r.width;
+    const cy = r.top + parseFloat(tapM[2]) / H * r.height;
+    function mk(t) {
+      return new PointerEvent(t, { clientX: cx, clientY: cy, bubbles: true,
+        pointerId: 1, pointerType: "touch", isPrimary: true });
+    }
+    cv.dispatchEvent(mk("pointerdown"));
+    setTimeout(function () { window.dispatchEvent(mk("pointerup")); }, 80);
+  }, 500);
+}
+
+/* 调试：?aim=x,y 只按下不松手，用于截图检查瞄准线 */
+const aimM = qs.match(/aim=([\d.]+),([\d.]+)/);
+if (aimM) {
+  setTimeout(function () {
+    const r = cv.getBoundingClientRect();
+    const cx = r.left + parseFloat(aimM[1]) / W * r.width;
+    const cy = r.top + parseFloat(aimM[2]) / H * r.height;
+    cv.dispatchEvent(new PointerEvent("pointerdown", {
+      clientX: cx, clientY: cy, bubbles: true,
+      pointerId: 1, pointerType: "touch", isPrimary: true
+    }));
+  }, 400);
+}
+
+/* 调试：?test=fast 自检加速锁存与恢复逻辑 */
+const testM = qs.match(/test=(\w+)/);
+if (testM && testM[1] === "fast") {
+  newGame("normal");
+  const b0 = S.balls[0], b1 = S.balls[1];
+  b0.state = "fly"; b0.x = 225; b0.y = 120; b0.vx = 0; b0.vy = 0; b0.hit = false;
+  b0.real = FAST_TRIGGER + 0.1;
+  b1.state = "fly"; b1.x = 300; b1.y = 140; b1.vx = 0; b1.vy = 0; b1.hit = false;
+  b1.real = 0;
+  S.state = "flying";
+
+  for (let i = 0; i < 60; i++) update(1 / 60);
+  const r1 = S.rate;
+
+  // 慢球先回顶，但还有另一个球在飞 → 应保持加速
+  b0.state = "home"; b0.real = 0;
+  for (let i = 0; i < 60; i++) update(1 / 60);
+  const r2 = S.rate;
+
+  // 全部回顶 → 才降速
+  b1.state = "home"; b1.real = 0;
+  for (let i = 0; i < 120; i++) update(1 / 60);
+  const r3 = S.rate;
+
+  S.err = "TEST fast: ramp=" + r1.toFixed(2) + " hold=" + r2.toFixed(2) +
+          " recover=" + r3.toFixed(2);
+}
+
+/* 调试：?test=bot 让托管机器人跑一段，检查推进与瞄准精度 */
+if (testM && testM[1] === "bot") {
+  newGame("normal");
+  S.bot = true;
+  for (let i = 0; i < 1200; i++) update(1 / 60);
+  const sc = S.score, bn = S.balls.length, lv = S.level;
+
+  // 只剩一个方块时，瞄准角应精确指向它
+  newGame("normal");
+  S.blocks = [];
+  S.blocks.push(mkBlock(5, 6, 10, "block"));
+  S.state = "aim"; S.bot = true; S.botTimer = 0; S.botAimed = false;
+  for (let i = 0; i < 20; i++) update(1 / 60);
+  const t = S.blocks[0];
+  const want = Math.atan2(t.x - GAP.x, t.y - GAP.y);
+  const err = Math.abs(S.aim - want);
+
+  S.err = "TEST bot: score=" + sc + " lv=" + lv + " balls=" + bn +
+          " aimErr=" + err.toFixed(4);
+}
+
+requestAnimationFrame(loop);
+
+})();
+</script>
+</body>
+</html>
