@@ -63,9 +63,11 @@ const FAST_RATE = 3;             // 加速倍率
 const SUBSTEP = 1 / 240;         // 物理子步长
 const TAU = Math.PI * 2;
 
-/* 托管机器人：目标评分 = 高度权重 × 归一化高度 + 数字权重 × 归一化数字 */
-const BOT_W_ROW = 1.0;
-const BOT_W_SIZE = 0.45;
+/* 托管机器人：目标评分 = 指数高度项 ×（1 + 数字权重 × 归一化数字）
+   高度项取指数曲线，越靠顶量级增长越快；这样高处只要还有方块，下方就算
+   数字很大也很难反超（相邻行最多勉强打平，隔 2 行以上必然优先高处） */
+const BOT_W_SIZE = 0.45;         // 数字权重（只影响同高度附近的取舍）
+const BOT_ROW_BASE = 50;         // 高度指数底：越大越偏向高处
 const BOT_AIM_DELAY = 0.30;      // 进入瞄准后多久开始选目标
 const BOT_FIRE_DELAY = 0.22;     // 显示瞄准线多久后发射
 
@@ -128,9 +130,10 @@ const S = {
   fastLock: false,         // 本轮是否已进入加速（锁定到本轮所有球回收）
   bot: false,              // 托管游玩
   botPlus: true,           // 托管时是否自动点 +5 球
+  botScoreFn: null,        // 仅调试用：替换目标评分函数
   botTimer: 0, botAimed: false, lastState: "",
   botTarget: null,         // 当前瞄准的目标（仅用于高亮显示）
-  hitSnd: 0, err: null
+  hitSnd: 0, err: null, err2: null
 };
 MODE_KEYS.forEach(function (k) {
   try { S.bests[k] = parseInt(localStorage.getItem("bounce_best_" + k) || "0", 10) || 0; }
@@ -832,9 +835,17 @@ window.addEventListener("keydown", e => {
 });
 
 /* ---------------- 托管机器人 ---------------- */
-/* 评分 = 高度权重 × (row / 最高行) + 数字权重 × (hp / 场上最大 hp)
-   分数最高的方块就是本轮瞄准目标 */
-function bestTarget() {
+/* score = BOT_ROW_BASE^x × (1 + BOT_W_SIZE × hp/maxHp)      x = row/(ROWS-1)
+   高度是指数量级项，数字只是在同高度附近微调；
+   这样“高处有方块、低处有巨块”时不会再去打下方的那块。 */
+function botScore(b, maxHp) {
+  const x = clamp(b.r / (ROWS - 1), 0, 1);
+  const height = Math.pow(BOT_ROW_BASE, x);          // 1 → BOT_ROW_BASE
+  const size = clamp(b.hp / Math.max(1, maxHp), 0, 1);
+  return height * (1 + BOT_W_SIZE * size);
+}
+function bestTarget(scoreFn) {
+  const fn = scoreFn || botScore;
   let best = null, bestScore = -1e9, maxHp = 1;
   for (let i = 0; i < S.blocks.length; i++) {
     const b = S.blocks[i];
@@ -843,9 +854,7 @@ function bestTarget() {
   for (let i = 0; i < S.blocks.length; i++) {
     const b = S.blocks[i];
     if (!isBlock(b)) continue;
-    const hN = b.r / (ROWS - 1);
-    const sN = b.hp / maxHp;
-    const sc = BOT_W_ROW * hN + BOT_W_SIZE * sN;
+    const sc = fn(b, maxHp);
     if (sc > bestScore) { bestScore = sc; best = b; }
   }
   return best;
@@ -870,7 +879,7 @@ function botStep(realDt) {
   if (!S.botAimed) {
     if (S.botTimer >= BOT_AIM_DELAY) {
       if (S.botPlus && !S.adUsed) addBallsBtn();
-      const t = bestTarget();
+      const t = bestTarget(S.botScoreFn);
       S.botTarget = t;
       aimAtBlock(t);
       S.botAimed = true;
@@ -2023,6 +2032,7 @@ function render() {
     ctx.textAlign = "left";
     ctx.textBaseline = "top";
     ctx.fillText(String(S.err).slice(0, 64), 8, 6);
+    if (S.err2) ctx.fillText(String(S.err2).slice(0, 64), 8, 22);
   }
 }
 
@@ -2156,14 +2166,58 @@ if (testM && testM[1] === "fast") {
           " recover=" + r3.toFixed(2);
 }
 
-/* 调试：?test=bot 让托管机器人跑一段，检查推进与瞄准精度 */
+/* 调试：?test=rowbias 对比“旧线性高度项”与“新指数高度项”的实际表现 */
+if (testM && testM[1] === "rowbias") {
+  const oldFn = function (b, m) { return b.r / (ROWS - 1) + 0.45 * (b.hp / m); };
+
+  function runBias(scoreFn, frames) {
+    newGame("normal");
+    S.bot = true;
+    S.botScoreFn = scoreFn;
+    let n = 0, low = 0, low2 = 0, dg = 0, dgn = 0, prev = false;
+    for (let i = 0; i < frames; i++) {
+      update(1 / 60);
+      if (S.state === "aim" && S.botAimed && !prev) {
+        const list = [];
+        for (let k = 0; k < S.blocks.length; k++) if (isBlock(S.blocks[k])) list.push(S.blocks[k]);
+        if (list.length >= 2) {
+          let maxHp = 1, maxRow = 0, hasHigh = false;
+          for (let k = 0; k < list.length; k++) {
+            if (list[k].hp > maxHp) maxHp = list[k].hp;
+            if (list[k].r > maxRow) maxRow = list[k].r;
+            if (list[k].r >= 8) hasHigh = true;
+          }
+          const p = bestTarget(scoreFn);
+          n++;
+          if (p.r < maxRow) low++;
+          if (maxRow - p.r >= 2) low2++;
+          if (hasHigh) { dgn++; if (p.r <= 5) dg++; }
+        }
+      }
+      prev = S.botAimed;
+    }
+    return { n: n, low: low, low2: low2, dg: dg, dgn: dgn,
+             sc: S.score, lv: S.level };
+  }
+
+  const A = runBias(oldFn, 24000);
+  const B = runBias(null, 24000);
+  S.botScoreFn = null;
+
+  S.err = "OLD n=" + A.n + " low=" + A.low + " low2=" + A.low2 +
+          " dg=" + A.dg + "/" + A.dgn + " sc=" + A.sc + " lv=" + A.lv;
+  S.err2 = "NEW n=" + B.n + " low=" + B.low + " low2=" + B.low2 +
+           " dg=" + B.dg + "/" + B.dgn + " sc=" + B.sc + " lv=" + B.lv;
+}
+
+/* 调试：?test=bot 检查托管推进、瞄准精度与目标选择策略 */
 if (testM && testM[1] === "bot") {
   newGame("normal");
   S.bot = true;
   for (let i = 0; i < 1200; i++) update(1 / 60);
   const sc = S.score, bn = S.balls.length, lv = S.level;
 
-  // 只剩一个方块时，瞄准角应精确指向它
+  // 1) 只剩一个方块时，瞄准角应精确指向它
   newGame("normal");
   S.blocks = [];
   S.blocks.push(mkBlock(5, 6, 10, "block"));
@@ -2173,8 +2227,33 @@ if (testM && testM[1] === "bot") {
   const want = Math.atan2(t.x - GAP.x, t.y - GAP.y);
   const err = Math.abs(S.aim - want);
 
-  S.err = "TEST bot: score=" + sc + " lv=" + lv + " balls=" + bn +
-          " aimErr=" + err.toFixed(4);
+  // 2) 高处小方块 vs 低处巨块：必须选高处的
+  //    （这一组用旧的线性高度项会选错，正好用来做回归）
+  newGame("normal");
+  S.blocks = [];
+  const hi = mkBlock(9, 2, 2, "block");      // 很靠上，数字很小
+  const lo = mkBlock(1, 5, 999, "block");    // 很靠下，数字巨大
+  S.blocks.push(hi, lo);
+  const okHigh = bestTarget() === hi;
+
+  // 2b) 中等高度 vs 紧贴底部的巨块：旧公式会选底部，新公式应选上方
+  S.blocks = [];
+  const mid = mkBlock(4, 3, 2, "block");
+  const bot = mkBlock(0, 6, 999, "block");
+  S.blocks.push(mid, bot);
+  const okMid = bestTarget() === mid;
+
+  // 3) 同一行：应选数字更大的
+  S.blocks = [];
+  const a1 = mkBlock(6, 1, 5, "block");
+  const a2 = mkBlock(6, 4, 50, "block");
+  S.blocks.push(a1, a2);
+  const okSize = bestTarget() === a2;
+
+  S.err = "BOT sc=" + sc + " lv=" + lv + " bl=" + bn +
+          " err=" + err.toFixed(3) +
+          " hi=" + (okHigh ? 1 : 0) + " mid=" + (okMid ? 1 : 0) +
+          " sz=" + (okSize ? 1 : 0);
 }
 
 requestAnimationFrame(loop);
